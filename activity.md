@@ -1,5 +1,5 @@
 # APK.TW Check-in Activity
 
-Last run: 2026-12-04 12:01:15
+Last run: 2026-12-05 00:01:13
 
-Result: ✅ 簽到成功
+Result: ❌ Cookie 已失效
