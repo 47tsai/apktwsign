@@ -1,169 +1,284 @@
+"""APK.TW 自動簽到 + 每週積分任務領取。
+
+設計原則（2026-12-15 改版）：
+- 老網站偶爾抽風（Cloudflare 驗證、5xx、頁面載入不完整）是常態，
+  單次失敗不代表 Cookie 失效。同一輪內重試多次，全部失敗才通知。
+- 失敗要分類：真的跳到登入頁才算 Cookie 失效；其他都算暫時性失敗。
+- 簽到成功要正向確認（看到「已經簽到」），不再用「按鈕消失」猜。
+- 每輪順手檢查每週積分任務（id=7），可領就領、冷卻中就跳過；
+  這樣某天失敗隔天會自動補領，不用另外排每週行程。
+"""
+
+import html as html_lib
 import os
+import random
 import re
 import sys
-import requests
-from datetime import datetime
+import time
+from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
-STATE_FILE = "last_success_notification_date.txt"
+import requests
 
-APK_COOKIE = os.getenv("APK_COOKIE")
-DISCORD_WEBHOOK = os.getenv("DISCORD_WEBHOOK")
+STATE_FILE = "last_success_notification_date.txt"
+BASE = "https://apk.tw"
+WEEKLY_TASK_ID = 7
+SIGNIN_ATTEMPTS = 4
+SIGNIN_RETRY_DELAYS = [15, 45, 120]
+WEEKLY_ATTEMPTS = 2
+WEEKLY_RETRY_DELAY = 30
+
+
+class TransientError(Exception):
+    """暫時性失敗（網站抽風、驗證頁、連線問題），值得重試。"""
+
+
+class AuthError(Exception):
+    """確定跳到登入頁，Cookie 可能真的失效。"""
 
 
 def send_discord_msg(content):
-    if DISCORD_WEBHOOK:
-        try:
-            response = requests.post(
-                DISCORD_WEBHOOK,
-                json={
-                    "username": "簽到",
-                    "embeds": [
-                        {
-                            "title": "APK.TW 簽到通知",
-                            "description": content,
-                            "color": 0x00ff99 if content.startswith("✅") else 0xff5555,
-                            "footer": {
-                                "text": "Auto Check-in Bot"
-                            },
-                            "timestamp": datetime.utcnow().isoformat()
-                        }
-                    ]
-                },
-                timeout=10
-            )
-            response.raise_for_status()
-            return True
-        except Exception as e:
-            print(f"Discord 發送失敗: {e}")
-    return False
+    webhook = os.getenv("DISCORD_WEBHOOK")
+    if not webhook:
+        return False
+    try:
+        response = requests.post(
+            webhook,
+            json={
+                "username": "簽到",
+                "embeds": [
+                    {
+                        "title": "APK.TW 簽到通知",
+                        "description": content,
+                        "color": 0x00FF99 if content.startswith("✅") else 0xFF5555,
+                        "footer": {"text": "Auto Check-in Bot"},
+                        "timestamp": datetime.now(timezone.utc).isoformat(),
+                    }
+                ],
+            },
+            timeout=10,
+        )
+        response.raise_for_status()
+        return True
+    except Exception as e:
+        print(f"Discord 發送失敗: {e}")
+        return False
 
 
 def send_success_once(content):
     today = datetime.now(ZoneInfo("Asia/Taipei")).date().isoformat()
-
     try:
         with open(STATE_FILE, "r", encoding="utf-8") as f:
             last_notified = f.read().strip()
     except FileNotFoundError:
         last_notified = ""
-
     if last_notified == today:
         print(f"今日已發送過成功通知（{today}），略過。")
         return
-
     if send_discord_msg(content):
         with open(STATE_FILE, "w", encoding="utf-8") as f:
             f.write(today + "\n")
 
 
-def main():
-    headers = {
-        "Cookie": APK_COOKIE,
-        "User-Agent": (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) "
-            "Chrome/120.0.0.0 Safari/537.36"
-        )
-    }
+def make_session():
+    session = requests.Session()
+    session.headers.update(
+        {
+            "Cookie": os.getenv("APK_COOKIE") or "",
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/120.0.0.0 Safari/537.36"
+            ),
+            "Accept-Language": "zh-TW,zh;q=0.9",
+            "Referer": BASE + "/",
+        }
+    )
+    return session
 
+
+def page_title(text):
+    match = re.search(r"<title>(.*?)</title>", text, re.IGNORECASE | re.DOTALL)
+    return match.group(1).strip()[:80] if match else "(無標題)"
+
+
+def describe(resp):
+    return f"status={resp.status_code} url={resp.url} title={page_title(resp.text)!r}"
+
+
+def is_cloudflare_challenge(text):
+    markers = (
+        "challenge-platform",
+        "cf-chl",
+        "Just a moment",
+        "Attention Required",
+        "Checking your browser",
+    )
+    return any(m in text for m in markers)
+
+
+def is_login_page(resp):
+    if "mod=logging" in resp.url:
+        return True
+    return 'type="password"' in resp.text and "退出" not in resp.text
+
+
+def fetch(session, url, what):
     try:
-        # 1. 取得首頁並確認登入
-        home = requests.get(
-            "https://apk.tw/home.php?mod=spacecp",
-            headers=headers,
-            timeout=30
-        )
+        resp = session.get(url, timeout=30)
+    except requests.RequestException as e:
+        raise TransientError(f"{what}連線失敗：{e}") from e
+    print(f"  {what}: {describe(resp)}")
+    if resp.status_code == 429 or resp.status_code >= 500:
+        raise TransientError(f"{what} HTTP {resp.status_code}")
+    if is_cloudflare_challenge(resp.text):
+        raise TransientError(f"{what}遇到 Cloudflare 驗證頁")
+    if is_login_page(resp):
+        raise AuthError(f"{what}跳到登入頁，Cookie 可能已失效")
+    if "退出" not in resp.text:
+        raise TransientError(f"{what}頁面異常（無登入標記）")
+    return resp
 
-        html = home.text
 
-        if "退出" not in html:
-            result = "❌ Cookie 已失效"
-            discord_msg = "❌ **APK.TW 簽到失敗：Cookie 已失效**"
-            send_discord_msg(discord_msg)
-            return result, False
+def extract_formhash(text):
+    match = re.search(r"formhash=([A-Za-z0-9]+)", text)
+    if match:
+        return match.group(1)
+    match = re.search(r'name="formhash"\s+value="([^"]+)"', text)
+    return match.group(1) if match else None
 
-        # 2. 取得 formhash
-        match = re.search(
-            r'name="formhash" value="([^"]+)"',
-            html
-        )
 
-        if not match:
-            result = "❌ 無法取得 formhash"
-            discord_msg = "❌ **APK.TW 簽到失敗：無法取得 formhash**"
-            send_discord_msg(discord_msg)
-            return result, False
+def attempt_signin(session):
+    plugin_url = f"{BASE}/plugin.php?id=dsu_amupper:pper"
+    check = fetch(session, plugin_url, "簽到頁")
+    if "已經簽到" in check.text or "今日已簽" in check.text:
+        return "今日已簽到"
+    formhash = extract_formhash(check.text)
+    if not formhash:
+        home = fetch(session, f"{BASE}/home.php?mod=spacecp", "個人頁")
+        formhash = extract_formhash(home.text)
+    if not formhash:
+        raise TransientError("無法取得 formhash")
+    sign_url = f"{plugin_url}&ajax=1&formhash={formhash}"
+    try:
+        sign_resp = session.get(sign_url, timeout=30)
+    except requests.RequestException as e:
+        raise TransientError(f"簽到請求連線失敗：{e}") from e
+    print(f"  簽到請求: {describe(sign_resp)}")
+    if sign_resp.status_code == 429 or sign_resp.status_code >= 500:
+        raise TransientError(f"簽到請求 HTTP {sign_resp.status_code}")
+    if is_cloudflare_challenge(sign_resp.text):
+        raise TransientError("簽到請求遇到 Cloudflare 驗證頁")
+    verify = fetch(session, plugin_url, "簽到後檢查頁")
+    if "已經簽到" in verify.text or "今日已簽" in verify.text:
+        return "簽到成功"
+    if 'id="my_amupper"' in verify.text:
+        raise TransientError("簽到後按鈕還在，簽到未生效")
+    raise TransientError("簽到後狀態不明（無已簽到文字、無按鈕）")
 
-        formhash = match.group(1)
 
-        # 3. 執行簽到
-        sign_url = (
-            f"https://apk.tw/plugin.php?"
-            f"id=dsu_amupper:pper&ajax=1&formhash={formhash}"
-        )
+def run_signin(session, sleep=time.sleep):
+    last_error = None
+    for attempt in range(1, SIGNIN_ATTEMPTS + 1):
+        print(f"簽到嘗試 {attempt}/{SIGNIN_ATTEMPTS}")
+        try:
+            return attempt_signin(session), attempt
+        except AuthError as e:
+            last_error = e
+            print(f"  失敗（登入問題）：{e}")
+            if attempt >= 2:
+                raise
+        except TransientError as e:
+            last_error = e
+            print(f"  失敗（暫時性）：{e}")
+        if attempt < SIGNIN_ATTEMPTS:
+            delay = SIGNIN_RETRY_DELAYS[attempt - 1] + random.uniform(0, 5)
+            print(f"  等 {delay:.0f} 秒後重試")
+            sleep(delay)
+    raise last_error
 
-        requests.get(
-            sign_url,
-            headers=headers,
-            timeout=30
-        )
 
-        # 4. 檢查簽到狀態
-        check = requests.get(
-            "https://apk.tw/plugin.php?id=dsu_amupper:pper",
-            headers=headers,
-            timeout=30
-        ).text
+def find_task_action(text, action):
+    for href in re.findall(r'href="([^"]+)"', text):
+        url = html_lib.unescape(href)
+        if "mod=task" in url and f"do={action}" in url and re.search(rf"id={WEEKLY_TASK_ID}(?!\d)", url):
+            if url.startswith("http"):
+                return url
+            return BASE + "/" + url.lstrip("/")
+    return None
 
-        already_signed = (
-            "已經簽到" in check or
-            "今日已簽" in check
-        )
 
-        still_has_button = 'id="my_amupper"' in check
+def attempt_weekly_task(session):
+    now_taipei = datetime.now(ZoneInfo("Asia/Taipei"))
+    if 3 <= now_taipei.hour < 6:
+        return "cooldown", "任務中心審核時段（03:00–06:00），本輪跳過"
+    view_url = f"{BASE}/home.php?mod=task&do=view&id={WEEKLY_TASK_ID}"
+    page = fetch(session, view_url, "每週任務頁")
+    draw_url = find_task_action(page.text, "draw")
+    apply_url = find_task_action(page.text, "apply")
+    if apply_url and not draw_url:
+        print("  每週任務可申請，申請中")
+        fetch(session, apply_url, "每週任務申請")
+        page = fetch(session, view_url, "申請後任務頁")
+        draw_url = find_task_action(page.text, "draw")
+    if draw_url:
+        print("  每週任務可領取，領取中")
+        result_page = fetch(session, draw_url, "每週任務領取")
+        if any(m in result_page.text for m in ("恭喜", "獲得", "任務完成", "已完成", "獎勵")):
+            return "claimed", "每週積分已領取"
+        page = fetch(session, view_url, "領取後任務頁")
+        if not find_task_action(page.text, "draw") and not find_task_action(page.text, "apply"):
+            return "claimed", "每週積分已領取（狀態已更新）"
+        raise TransientError("每週任務領取後狀態不明")
+    return "cooldown", "每週任務冷卻中或已領取，本輪跳過"
 
-        if already_signed:
-            result = "✅ 今日已簽到"
-            # 是否已通知由每日狀態檔統一判斷。
-            discord_msg = "✅ **APK.TW 簽到成功**"
-            success = True
 
-        elif not still_has_button:
-            result = "✅ 簽到成功"
-            discord_msg = "✅ **APK.TW 簽到成功**"
-            success = True
+def run_weekly_task(session, sleep=time.sleep):
+    last_error = None
+    for attempt in range(1, WEEKLY_ATTEMPTS + 1):
+        print(f"每週任務檢查 {attempt}/{WEEKLY_ATTEMPTS}")
+        try:
+            return attempt_weekly_task(session)
+        except AuthError:
+            raise
+        except TransientError as e:
+            last_error = e
+            print(f"  失敗（暫時性）：{e}")
+            if attempt < WEEKLY_ATTEMPTS:
+                sleep(WEEKLY_RETRY_DELAY + random.uniform(0, 5))
+    raise last_error
 
-        elif "退出" not in check:
-            result = "❌ Cookie 已失效"
-            discord_msg = "❌ **APK.TW 簽到失敗：Cookie 已失效**"
-            success = False
 
-        else:
-            result = "❌ 發生未知錯誤"
-            discord_msg = "❌ **APK.TW 簽到失敗：發生未知錯誤**"
-            success = False
-
-        if discord_msg:
-            if discord_msg.startswith("✅"):
-                send_success_once(discord_msg)
-            else:
-                send_discord_msg(discord_msg)
-
-        return result, success
-
-    except Exception as e:
-        result = f"❌ {str(e)}"
-        discord_msg = f"❌ **APK.TW 簽到失敗：{str(e)}**"
-        send_discord_msg(discord_msg)
+def main():
+    session = make_session()
+    try:
+        signin_note, attempts = run_signin(session)
+    except AuthError as e:
+        result = f"❌ Cookie 已失效（{e}）"
+        send_discord_msg(f"❌ **APK.TW 簽到失敗：Cookie 已失效**\n{e}")
         return result, False
+    except TransientError as e:
+        result = f"❌ 簽到失敗（重試 {SIGNIN_ATTEMPTS} 次仍失敗：{e}）"
+        send_discord_msg(f"❌ **APK.TW 簽到失敗**（重試 {SIGNIN_ATTEMPTS} 次）\n{e}")
+        return result, False
+    print(f"簽到完成：{signin_note}（第 {attempts} 次嘗試）")
+    send_success_once("✅ **APK.TW 簽到成功**")
+    try:
+        weekly_status, weekly_note = run_weekly_task(session)
+        print(f"每週任務：{weekly_note}")
+        if weekly_status == "claimed":
+            send_discord_msg("✅ **APK.TW 每週積分已領取**")
+        return f"✅ {signin_note}；{weekly_note}", True
+    except AuthError as e:
+        send_discord_msg(f"⚠️ **APK.TW 簽到成功，但每週任務遇到登入問題**\n{e}")
+        return f"✅ {signin_note}；每週任務登入問題（{e}）", True
+    except TransientError as e:
+        send_discord_msg(f"⚠️ **APK.TW 簽到成功，但每週任務本輪失敗，下輪自動補領**\n{e}")
+        return f"✅ {signin_note}；每週任務本輪失敗（{e}）", True
 
 
 if __name__ == "__main__":
     result, success = main()
-
-    # 給 GitHub Actions 使用
     print(f"RESULT={result}")
-
     if not success:
         sys.exit(1)
