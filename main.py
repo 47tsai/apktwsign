@@ -103,7 +103,7 @@ def page_title(text):
 
 
 def describe(resp):
-    return f"status={resp.status_code} url={resp.url} title={page_title(resp.text)!r}"
+    return f"status={resp.status_code} len={len(resp.text)} url={resp.url} title={page_title(resp.text)!r}"
 
 
 def is_cloudflare_challenge(text):
@@ -130,7 +130,9 @@ def fetch(session, url, what):
         raise TransientError(f"{what}連線失敗：{e}") from e
     print(f"  {what}: {describe(resp)}")
     if resp.status_code == 429 or resp.status_code >= 500:
-        raise TransientError(f"{what} HTTP {resp.status_code}")
+        raise TransientError(f"{what} HTTP {resp.status_code}（網站主機異常）")
+    if len(resp.text) < 100:
+        raise TransientError(f"{what}回傳空白頁（網站主機異常）")
     if is_cloudflare_challenge(resp.text):
         raise TransientError(f"{what}遇到 Cloudflare 驗證頁")
     if is_login_page(resp):
@@ -251,30 +253,35 @@ def run_weekly_task(session, sleep=time.sleep):
 
 def main():
     session = make_session()
+    signin_ok = True
     try:
         signin_note, attempts = run_signin(session)
+        print(f"簽到完成：{signin_note}（第 {attempts} 次嘗試）")
+        send_success_once("✅ **APK.TW 簽到成功**")
+        signin_result = f"✅ {signin_note}"
     except AuthError as e:
-        result = f"❌ Cookie 已失效（{e}）"
+        signin_ok = False
+        signin_result = f"❌ Cookie 已失效（{e}）"
         send_discord_msg(f"❌ **APK.TW 簽到失敗：Cookie 已失效**\n{e}")
-        return result, False
     except TransientError as e:
-        result = f"❌ 簽到失敗（重試 {SIGNIN_ATTEMPTS} 次仍失敗：{e}）"
+        signin_ok = False
+        signin_result = f"❌ 簽到失敗（重試 {SIGNIN_ATTEMPTS} 次仍失敗：{e}）"
         send_discord_msg(f"❌ **APK.TW 簽到失敗**（重試 {SIGNIN_ATTEMPTS} 次）\n{e}")
-        return result, False
-    print(f"簽到完成：{signin_note}（第 {attempts} 次嘗試）")
-    send_success_once("✅ **APK.TW 簽到成功**")
+    # 每週任務獨立檢查：簽到失敗也要跑，免得整週漏領
     try:
         weekly_status, weekly_note = run_weekly_task(session)
         print(f"每週任務：{weekly_note}")
         if weekly_status == "claimed":
             send_discord_msg("✅ **APK.TW 每週積分已領取**")
-        return f"✅ {signin_note}；{weekly_note}", True
     except AuthError as e:
-        send_discord_msg(f"⚠️ **APK.TW 簽到成功，但每週任務遇到登入問題**\n{e}")
-        return f"✅ {signin_note}；每週任務登入問題（{e}）", True
+        weekly_note = f"每週任務登入問題（{e}）"
+        if signin_ok:
+            send_discord_msg(f"⚠️ **APK.TW 簽到成功，但每週任務遇到登入問題**\n{e}")
     except TransientError as e:
-        send_discord_msg(f"⚠️ **APK.TW 簽到成功，但每週任務本輪失敗，下輪自動補領**\n{e}")
-        return f"✅ {signin_note}；每週任務本輪失敗（{e}）", True
+        weekly_note = f"每週任務本輪失敗（{e}），下輪自動補領"
+        if signin_ok:
+            send_discord_msg(f"⚠️ **APK.TW 簽到成功，但每週任務本輪失敗，下輪自動補領**\n{e}")
+    return f"{signin_result}；{weekly_note}", signin_ok
 
 
 if __name__ == "__main__":
