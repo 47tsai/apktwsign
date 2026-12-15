@@ -282,20 +282,46 @@ def weekly_only_enabled(argv=None):
         return False
 
 
+def weekly_short(status):
+    """給 README／activity 顯示的每週任務短狀態。"""
+    return {
+        "claimed": "✅ 已領取",
+        "cooldown": "ℹ️ 冷卻中／已領取",
+        "skipped": "⏭️ 非星期二跳過",
+        "auth_error": "❌ Cookie 已失效",
+        "transient_error": "❌ 本輪失敗，星期二後續輪次再試",
+    }[status]
+
+
+def outcome(result, ok, signin, weekly_status):
+    return {
+        "result": result,
+        "ok": ok,
+        "signin": signin,
+        "weekly": weekly_short(weekly_status),
+        "weekly_claimed": weekly_status == "claimed",
+    }
+
+
 def run_weekly_only(session):
     """只跑每週任務：結果一律通知，方便單獨驗證這條路。"""
+    signin = "—（單跑未簽到）"
     try:
         status, note = run_weekly_task(session)
         print(f"每週任務（單跑）：{note}")
         icon = "✅" if status == "claimed" else "ℹ️"
         send_discord_msg(f"{icon} **APK.TW 每週任務單跑結果**\n{note}")
-        return f"{icon} 每週任務單跑：{note}", True
+        return outcome(f"{icon} 每週任務單跑：{note}", True, signin, status)
     except AuthError as e:
         send_discord_msg(f"❌ **APK.TW 每週任務單跑失敗：Cookie 已失效**\n{e}")
-        return f"❌ 每週任務單跑：Cookie 已失效（{e}）", False
+        return outcome(
+            f"❌ 每週任務單跑：Cookie 已失效（{e}）", False, signin, "auth_error"
+        )
     except TransientError as e:
         send_discord_msg(f"❌ **APK.TW 每週任務單跑失敗**\n{e}")
-        return f"❌ 每週任務單跑失敗（{e}）", False
+        return outcome(
+            f"❌ 每週任務單跑失敗（{e}）", False, signin, "transient_error"
+        )
 
 
 def main():
@@ -321,25 +347,43 @@ def main():
     if not weekly_due():
         weekly_note = "每週任務非星期二，本輪跳過"
         print(weekly_note)
-        return f"{signin_result}；{weekly_note}", signin_ok
+        return outcome(
+            f"{signin_result}；{weekly_note}", signin_ok, signin_result, "skipped"
+        )
     try:
         weekly_status, weekly_note = run_weekly_task(session)
         print(f"每週任務：{weekly_note}")
         if weekly_status == "claimed":
             send_discord_msg("✅ **APK.TW 每週積分已領取**")
     except AuthError as e:
+        weekly_status = "auth_error"
         weekly_note = f"每週任務登入問題（{e}）"
         if signin_ok:
             send_discord_msg(f"⚠️ **APK.TW 簽到成功，但每週任務遇到登入問題**\n{e}")
     except TransientError as e:
+        weekly_status = "transient_error"
         weekly_note = f"每週任務本輪失敗（{e}），星期二後續輪次再試"
         if signin_ok:
             send_discord_msg(f"⚠️ **APK.TW 簽到成功，但每週任務本輪失敗，星期二後續輪次再試**\n{e}")
-    return f"{signin_result}；{weekly_note}", signin_ok
+    return outcome(
+        f"{signin_result}；{weekly_note}", signin_ok, signin_result, weekly_status
+    )
+
+
+def format_output(out):
+    """workflow 解析用的結果行：README／activity 分欄顯示靠這幾行。"""
+    return "\n".join(
+        [
+            f"SIGNIN_RESULT={out['signin']}",
+            f"WEEKLY_RESULT={out['weekly']}",
+            f"WEEKLY_CLAIMED={1 if out['weekly_claimed'] else 0}",
+            f"RESULT={out['result']}",
+        ]
+    )
 
 
 if __name__ == "__main__":
-    result, success = main()
-    print(f"RESULT={result}")
-    if not success:
+    out = main()
+    print(format_output(out))
+    if not out["ok"]:
         sys.exit(1)
