@@ -40,22 +40,38 @@ jobs:
 
       - name: Update activity
         run: |
-          RESULT=$(grep "RESULT=" result.txt | sed 's/RESULT=//')
+          RESULT=$(grep "^RESULT=" result.txt | sed 's/^RESULT=//' || true)
+          SIGNIN=$(grep "^SIGNIN_RESULT=" result.txt | sed 's/^SIGNIN_RESULT=//' || true)
+          WEEKLY=$(grep "^WEEKLY_RESULT=" result.txt | sed 's/^WEEKLY_RESULT=//' || true)
+          if [ -z "$SIGNIN" ]; then SIGNIN="$RESULT"; fi
+          if [ -z "$WEEKLY" ]; then WEEKLY="—"; fi
           TIME=$(TZ='Asia/Taipei' date '+%Y-%m-%d %H:%M:%S')
+          TODAY=$(TZ='Asia/Taipei' date '+%Y-%m-%d')
+          LAST_WEEKLY_CLAIM=$(grep "^Last weekly claim:" activity.md 2>/dev/null | sed 's/^Last weekly claim: //' || true)
+          if grep -q "^WEEKLY_CLAIMED=1" result.txt; then
+            LAST_WEEKLY_CLAIM="$TODAY"
+          fi
+          if [ -z "$LAST_WEEKLY_CLAIM" ] || [ "$LAST_WEEKLY_CLAIM" = "—" ]; then LAST_WEEKLY_CLAIM="—"; fi
 
           echo "# APK.TW Check-in Activity" > activity.md
           echo "" >> activity.md
           echo "Last run: $TIME" >> activity.md
           echo "" >> activity.md
+          echo "Sign-in: $SIGNIN" >> activity.md
+          echo "" >> activity.md
+          echo "Weekly task: $WEEKLY" >> activity.md
+          echo "" >> activity.md
+          echo "Last weekly claim: $LAST_WEEKLY_CLAIM" >> activity.md
+          echo "" >> activity.md
           echo "Result: $RESULT" >> activity.md
 
           echo "# APK.TW 自動簽到" > README.md
           echo "" >> README.md
-          echo "| 帳號 | 上次簽到時間 | 簽到結果 |" >> README.md
-          echo "| --- | --- | --- |" >> README.md
-          echo "| APK.TW 帳號 | $TIME | $RESULT |" >> README.md
+          echo "| 帳號 | 上次執行時間 | 簽到結果 | 每週任務狀態 | 上次每週領取 |" >> README.md
+          echo "| --- | --- | --- | --- | --- |" >> README.md
+          echo "| APK.TW 帳號 | $TIME | $SIGNIN | $WEEKLY | $LAST_WEEKLY_CLAIM |" >> README.md
           echo "" >> README.md
-          echo "> 此頁面由 GitHub Actions 自動更新。" >> README.md
+          echo "> 此頁面由 GitHub Actions 自動更新。每週任務只在星期二檢查。" >> README.md
 
       - name: Commit activity and README
         run: |
