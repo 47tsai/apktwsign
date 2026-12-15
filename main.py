@@ -152,13 +152,13 @@ def extract_formhash(text):
 
 def attempt_signin(session):
     plugin_url = f"{BASE}/plugin.php?id=dsu_amupper:pper"
+    # 先查個人頁確認登入狀態：簽到插件頁對訪客回空白頁，
+    # 只看插件頁分不出「Cookie 失效」和「網站抽風」
+    home = fetch(session, f"{BASE}/home.php?mod=spacecp", "個人頁")
     check = fetch(session, plugin_url, "簽到頁")
     if "已經簽到" in check.text or "今日已簽" in check.text:
         return "今日已簽到"
-    formhash = extract_formhash(check.text)
-    if not formhash:
-        home = fetch(session, f"{BASE}/home.php?mod=spacecp", "個人頁")
-        formhash = extract_formhash(home.text)
+    formhash = extract_formhash(check.text) or extract_formhash(home.text)
     if not formhash:
         raise TransientError("無法取得 formhash")
     sign_url = f"{plugin_url}&ajax=1&formhash={formhash}"
