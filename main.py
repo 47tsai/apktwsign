@@ -132,7 +132,7 @@ def is_login_page(resp):
     return 'type="password"' in resp.text and "退出" not in resp.text
 
 
-def fetch(session, url, what):
+def fetch(session, url, what, require_marker=True):
     try:
         resp = session.get(url, timeout=30)
     except requests.RequestException as e:
@@ -146,7 +146,9 @@ def fetch(session, url, what):
         raise TransientError(f"{what}遇到 Cloudflare 驗證頁")
     if is_login_page(resp):
         raise AuthError(f"{what}跳到登入頁，Cookie 可能已失效")
-    if "退出" not in resp.text:
+    # 任務申請／領取後的「提示信息」頁沒有登入標記（2026-12-15 實測），
+    # 那種頁面不要求標記，登入失效仍由上面的登入頁判斷擋下
+    if require_marker and "退出" not in resp.text:
         raise TransientError(f"{what}頁面異常（無登入標記）")
     return resp
 
@@ -230,12 +232,12 @@ def attempt_weekly_task(session):
     print(f"  每週任務狀態：可申請={bool(apply_url)} 可領取={bool(draw_url)}")
     if apply_url and not draw_url:
         print("  每週任務可申請，申請中")
-        fetch(session, apply_url, "每週任務申請")
+        fetch(session, apply_url, "每週任務申請", require_marker=False)
         page = fetch(session, view_url, "申請後任務頁")
         draw_url = find_task_action(page.text, "draw")
     if draw_url:
         print("  每週任務可領取，領取中")
-        result_page = fetch(session, draw_url, "每週任務領取")
+        result_page = fetch(session, draw_url, "每週任務領取", require_marker=False)
         if any(m in result_page.text for m in ("恭喜", "獲得", "任務完成", "已完成", "獎勵")):
             return "claimed", "每週積分已領取"
         page = fetch(session, view_url, "領取後任務頁")
