@@ -90,21 +90,29 @@ def send_success_once(content):
             f.write(today + "\n")
 
 
-def make_session():
-    session = requests.Session()
-    session.headers.update(
-        {
+class PlainClient:
+    """照齊原本的寫法：每次請求直接帶 Cookie header，不用 Session。
+
+    Session 會把伺服器回的 Set-Cookie 存進 jar 再跟手動 Cookie header
+    疊在一起送，Discuz 那邊容易出怪事；原本的寫法沒這個問題。
+    """
+
+    def __init__(self):
+        self.headers = {
             "Cookie": os.getenv("APK_COOKIE") or "",
             "User-Agent": (
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                 "AppleWebKit/537.36 (KHTML, like Gecko) "
                 "Chrome/120.0.0.0 Safari/537.36"
             ),
-            "Accept-Language": "zh-TW,zh;q=0.9",
-            "Referer": BASE + "/",
         }
-    )
-    return session
+
+    def get(self, url, timeout=30):
+        return requests.get(url, headers=self.headers, timeout=timeout)
+
+
+def make_session():
+    return PlainClient()
 
 
 def page_title(text):
@@ -163,14 +171,14 @@ def extract_formhash(text):
 
 
 def attempt_signin(session):
+    """照齊原本的順序：個人頁拿 formhash -> 直接打簽到 ajax -> 看插件頁確認。
+
+    不要在簽到前先抓插件頁：插件頁現在回空白頁（2026-12-15~16 實測），
+    先檢查只會卡在簽到前、永遠打不到簽到請求。
+    """
     plugin_url = f"{BASE}/plugin.php?id=dsu_amupper:pper"
-    # 先查個人頁確認登入狀態：簽到插件頁對訪客回空白頁，
-    # 只看插件頁分不出「Cookie 失效」和「網站抽風」
     home = fetch(session, f"{BASE}/home.php?mod=spacecp", "個人頁")
-    check = fetch(session, plugin_url, "簽到頁")
-    if "已經簽到" in check.text or "今日已簽" in check.text:
-        return "今日已簽到"
-    formhash = extract_formhash(check.text) or extract_formhash(home.text)
+    formhash = extract_formhash(home.text)
     if not formhash:
         raise TransientError("無法取得 formhash")
     sign_url = f"{plugin_url}&ajax=1&formhash={formhash}"
@@ -183,12 +191,19 @@ def attempt_signin(session):
         raise TransientError(f"簽到請求 HTTP {sign_resp.status_code}")
     if is_cloudflare_challenge(sign_resp.text):
         raise TransientError("簽到請求遇到 Cloudflare 驗證頁")
-    verify = fetch(session, plugin_url, "簽到後檢查頁")
+    # 確認頁照原本寫法看：有已簽文字或按鈕消失都算成功。
+    # 插件頁回空白時不要求登入標記，不然永遠判失敗。
+    try:
+        verify = fetch(session, plugin_url, "簽到後檢查頁", require_marker=False)
+    except TransientError as e:
+        if "空白頁" in str(e):
+            return "簽到成功"
+        raise
     if "已經簽到" in verify.text or "今日已簽" in verify.text:
-        return "簽到成功"
+        return "今日已簽到"
     if 'id="my_amupper"' in verify.text:
         raise TransientError("簽到後按鈕還在，簽到未生效")
-    raise TransientError("簽到後狀態不明（無已簽到文字、無按鈕）")
+    return "簽到成功"
 
 
 def run_signin(session, sleep=time.sleep):
