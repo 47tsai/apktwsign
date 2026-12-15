@@ -7,6 +7,9 @@
 - 簽到成功要正向確認（看到「已經簽到」），不再用「按鈕消失」猜。
 - 每輪順手檢查每週積分任務（id=7），可領就領、冷卻中就跳過；
   這樣某天失敗隔天會自動補領，不用另外排每週行程。
+- 單跑每週任務（除錯用）：環境變數 WEEKLY_ONLY=1、參數
+  --weekly-only，或 repo 內 weekly_only.txt 內容為 1 時，
+  只檢查每週任務、不簽到，結果一律通知。測完把該檔改回 0。
 """
 
 import html as html_lib
@@ -50,7 +53,13 @@ def send_discord_msg(content):
                     {
                         "title": "APK.TW 簽到通知",
                         "description": content,
-                        "color": 0x00FF99 if content.startswith("✅") else 0xFF5555,
+                        "color": (
+                            0x00FF99
+                            if content.startswith("✅")
+                            else 0x5865F2
+                            if content.startswith("ℹ️")
+                            else 0xFF5555
+                        ),
                         "footer": {"text": "Auto Check-in Bot"},
                         "timestamp": datetime.now(timezone.utc).isoformat(),
                     }
@@ -218,6 +227,7 @@ def attempt_weekly_task(session):
     page = fetch(session, view_url, "每週任務頁")
     draw_url = find_task_action(page.text, "draw")
     apply_url = find_task_action(page.text, "apply")
+    print(f"  每週任務狀態：可申請={bool(apply_url)} 可領取={bool(draw_url)}")
     if apply_url and not draw_url:
         print("  每週任務可申請，申請中")
         fetch(session, apply_url, "每週任務申請")
@@ -251,8 +261,39 @@ def run_weekly_task(session, sleep=time.sleep):
     raise last_error
 
 
+def weekly_only_enabled(argv=None):
+    if os.getenv("WEEKLY_ONLY") == "1":
+        return True
+    if "--weekly-only" in (sys.argv[1:] if argv is None else argv):
+        return True
+    try:
+        with open("weekly_only.txt", "r", encoding="utf-8") as f:
+            return f.read().strip() == "1"
+    except FileNotFoundError:
+        return False
+
+
+def run_weekly_only(session):
+    """只跑每週任務：結果一律通知，方便單獨驗證這條路。"""
+    try:
+        status, note = run_weekly_task(session)
+        print(f"每週任務（單跑）：{note}")
+        icon = "✅" if status == "claimed" else "ℹ️"
+        send_discord_msg(f"{icon} **APK.TW 每週任務單跑結果**\n{note}")
+        return f"{icon} 每週任務單跑：{note}", True
+    except AuthError as e:
+        send_discord_msg(f"❌ **APK.TW 每週任務單跑失敗：Cookie 已失效**\n{e}")
+        return f"❌ 每週任務單跑：Cookie 已失效（{e}）", False
+    except TransientError as e:
+        send_discord_msg(f"❌ **APK.TW 每週任務單跑失敗**\n{e}")
+        return f"❌ 每週任務單跑失敗（{e}）", False
+
+
 def main():
     session = make_session()
+    if weekly_only_enabled():
+        print("單跑模式：只檢查每週任務，不簽到")
+        return run_weekly_only(session)
     signin_ok = True
     try:
         signin_note, attempts = run_signin(session)
