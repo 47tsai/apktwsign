@@ -5,8 +5,9 @@
   單次失敗不代表 Cookie 失效。同一輪內重試多次，全部失敗才通知。
 - 失敗要分類：真的跳到登入頁才算 Cookie 失效；其他都算暫時性失敗。
 - 簽到成功要正向確認（看到「已經簽到」），不再用「按鈕消失」猜。
-- 每輪順手檢查每週積分任務（id=7），可領就領、冷卻中就跳過；
-  這樣某天失敗隔天會自動補領，不用另外排每週行程。
+- 每週積分任務（id=7）只在星期一（台北時間）檢查，可領就領、
+  冷卻中就跳過；星期一兩輪都查，半夜失敗中午還能補。
+  其他天不查（2026-12-15 齊定案：每週星期一一次就行）。
 - 單跑每週任務（除錯用）：環境變數 WEEKLY_ONLY=1、參數
   --weekly-only，或 repo 內 weekly_only.txt 內容為 1 時，
   只檢查每週任務、不簽到，結果一律通知。測完把該檔改回 0。
@@ -263,6 +264,12 @@ def run_weekly_task(session, sleep=time.sleep):
     raise last_error
 
 
+def weekly_due(now=None):
+    """每週任務只在星期一（台北時間）檢查；單跑模式不受此限。"""
+    now = now or datetime.now(ZoneInfo("Asia/Taipei"))
+    return now.weekday() == 0
+
+
 def weekly_only_enabled(argv=None):
     if os.getenv("WEEKLY_ONLY") == "1":
         return True
@@ -310,7 +317,11 @@ def main():
         signin_ok = False
         signin_result = f"❌ 簽到失敗（重試 {SIGNIN_ATTEMPTS} 次仍失敗：{e}）"
         send_discord_msg(f"❌ **APK.TW 簽到失敗**（重試 {SIGNIN_ATTEMPTS} 次）\n{e}")
-    # 每週任務獨立檢查：簽到失敗也要跑，免得整週漏領
+    # 每週任務只在星期一檢查；簽到失敗也要跑，免得整週漏領
+    if not weekly_due():
+        weekly_note = "每週任務非星期一，本輪跳過"
+        print(weekly_note)
+        return f"{signin_result}；{weekly_note}", signin_ok
     try:
         weekly_status, weekly_note = run_weekly_task(session)
         print(f"每週任務：{weekly_note}")
@@ -321,9 +332,9 @@ def main():
         if signin_ok:
             send_discord_msg(f"⚠️ **APK.TW 簽到成功，但每週任務遇到登入問題**\n{e}")
     except TransientError as e:
-        weekly_note = f"每週任務本輪失敗（{e}），下輪自動補領"
+        weekly_note = f"每週任務本輪失敗（{e}），星期一後續輪次再試"
         if signin_ok:
-            send_discord_msg(f"⚠️ **APK.TW 簽到成功，但每週任務本輪失敗，下輪自動補領**\n{e}")
+            send_discord_msg(f"⚠️ **APK.TW 簽到成功，但每週任務本輪失敗，星期一後續輪次再試**\n{e}")
     return f"{signin_result}；{weekly_note}", signin_ok
 
 
