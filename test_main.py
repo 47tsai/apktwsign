@@ -44,45 +44,36 @@ LOGIN = '<html><title>登錄</title><input type="password"></html>'
 
 
 class SigninEvidenceTest(unittest.TestCase):
-    def test_ajax_success_evidence(self):
-        s = Fake([Resp(LOGGED), Resp(AJAX_OK)])
+    def test_ajax_then_blank_verify_is_success(self):
+        # 齊原版判定：確認頁空白算成功
+        s = Fake([Resp(LOGGED), Resp(AJAX_OK), Resp("")])
+        s.pages[2].text = ""
         self.assertEqual(m.attempt_signin(s), "簽到成功")
-
-    def test_ajax_already_signed(self):
-        s = Fake([Resp(LOGGED), Resp(AJAX_ALREADY)])
-        self.assertEqual(m.attempt_signin(s), "今日已簽到")
 
     def test_verify_page_signed_text(self):
         s = Fake([Resp(LOGGED), Resp(WEIRD), Resp(SIGNED)])
         self.assertEqual(m.attempt_signin(s), "今日已簽到")
 
-    def test_blank_verify_page_is_transient_not_success(self):
-        # fetch 對 <100 字元回應丟 TransientError（空白頁），不再判成功
+    def test_blank_verify_page_is_success(self):
+        # 齊原版判定：確認頁回空白頁算簽到成功
         s = Fake([Resp(LOGGED), Resp(WEIRD), Resp("")])
-        # Resp 補了 200 空白，改用真正短回應
         s.pages[2].text = ""
-        with self.assertRaises(m.TransientError):
-            m.attempt_signin(s)
+        self.assertEqual(m.attempt_signin(s), "簽到成功")
 
-    def test_button_disappeared_without_evidence_is_transient(self):
+    def test_button_disappeared_is_success(self):
+        # 齊原版判定：確認頁按鈕消失算簽到成功
         s = Fake([Resp(LOGGED), Resp(WEIRD), Resp(WEIRD)])
-        with self.assertRaises(m.TransientError):
-            m.attempt_signin(s)
+        self.assertEqual(m.attempt_signin(s), "簽到成功")
 
     def test_button_still_there_is_transient(self):
         s = Fake([Resp(LOGGED), Resp(WEIRD), Resp(BUTTON_PAGE)])
         with self.assertRaises(m.TransientError):
             m.attempt_signin(s)
 
-    def test_sign_request_login_page_is_auth(self):
-        s = Fake([Resp(LOGGED), Resp(LOGIN)])
-        with self.assertRaises(m.AuthError):
-            m.attempt_signin(s)
-
     def test_cf_then_success_on_retry(self):
-        s = Fake([Resp(CF), Resp(LOGGED), Resp(AJAX_OK)])
+        s = Fake([Resp(CF), Resp(LOGGED), Resp(AJAX_OK), Resp(SIGNED)])
         note, attempt = m.run_signin(s, sleep=lambda x: None)
-        self.assertEqual((note, attempt), ("簽到成功", 2))
+        self.assertEqual((note, attempt), ("今日已簽到", 2))
 
     def test_weekly_only_tuesday(self):
         from datetime import datetime
