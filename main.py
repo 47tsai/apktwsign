@@ -191,19 +191,21 @@ def attempt_signin(session):
         raise TransientError(f"簽到請求 HTTP {sign_resp.status_code}")
     if is_cloudflare_challenge(sign_resp.text):
         raise TransientError("簽到請求遇到 Cloudflare 驗證頁")
-    # 確認頁照原本寫法看：有已簽文字或按鈕消失都算成功。
-    # 插件頁回空白時不要求登入標記，不然永遠判失敗。
-    try:
-        verify = fetch(session, plugin_url, "簽到後檢查頁", require_marker=False)
-    except TransientError as e:
-        if "空白頁" in str(e):
-            return "簽到成功"
-        raise
+    if is_login_page(sign_resp):
+        raise AuthError("簽到請求跳到登入頁，Cookie 可能已失效")
+    # 成功要有正向證據：簽到 ajax 回應或確認頁出現已簽文字。
+    # 確認頁空白、按鈕消失都不算成功（2026-12-18 收緊，避免假陽性），
+    # 歸暫時性失敗走既有重試；插件頁回空白時不要求登入標記。
+    if "已經簽到" in sign_resp.text or "今日已簽" in sign_resp.text:
+        return "今日已簽到"
+    if "簽到成功" in sign_resp.text:
+        return "簽到成功"
+    verify = fetch(session, plugin_url, "簽到後檢查頁", require_marker=False)
     if "已經簽到" in verify.text or "今日已簽" in verify.text:
         return "今日已簽到"
     if 'id="my_amupper"' in verify.text:
         raise TransientError("簽到後按鈕還在，簽到未生效")
-    return "簽到成功"
+    raise TransientError("簽到後確認頁無成功證據（空白或按鈕消失），不判成功")
 
 
 def run_signin(session, sleep=time.sleep):
