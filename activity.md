@@ -1,11 +1,11 @@
 # APK.TW Check-in Activity
 
-Last run: 2026-12-28 12:01:23
+Last run: 2026-12-29 00:01:47
 
 Sign-in: ✅ 簽到成功
 
-Weekly task: ⏭️ 非星期二跳過
+Weekly task: ✅ 已領取
 
-Last weekly claim: 2026-12-22
+Last weekly claim: 2026-12-29
 
-Result: ✅ 簽到成功；每週任務非星期二，本輪跳過
+Result: ✅ 簽到成功；每週積分已領取
